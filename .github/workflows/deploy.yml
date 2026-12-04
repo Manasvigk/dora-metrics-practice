@@ -17,6 +17,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Capture commit timestamp
+        id: commit
+        run: |
+          COMMIT_TIMESTAMP=$(git show -s --format=%cI "$GITHUB_SHA")
+          echo "commit_timestamp=$COMMIT_TIMESTAMP" >> "$GITHUB_OUTPUT"
+          echo "Commit SHA: $GITHUB_SHA"
+          echo "Commit timestamp: $COMMIT_TIMESTAMP"
+
       - name: Create deployment
         id: deployment
         uses: chrnorm/deployment-action@v2
@@ -26,7 +34,12 @@ jobs:
           description: DORA metrics practice
 
       - name: Simulate successful deployment
-        run: echo "Application deployment completed successfully"
+        id: capture
+        run: |
+          echo "Application deployment completed successfully"
+          DEPLOYMENT_TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          echo "deployment_timestamp=$DEPLOYMENT_TIMESTAMP" >> "$GITHUB_OUTPUT"
+          echo "Deployment timestamp: $DEPLOYMENT_TIMESTAMP"
 
       - name: Mark deployment successful
         if: success()
@@ -35,3 +48,67 @@ jobs:
           token: ${{ github.token }}
           deployment-id: ${{ steps.deployment.outputs.deployment_id }}
           state: success
+
+      - name: Generate LTFC CSV report
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_TIMESTAMP: ${{ steps.commit.outputs.commit_timestamp }}
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment_id }}
+          DEPLOYMENT_TIMESTAMP: ${{ steps.capture.outputs.deployment_timestamp }}
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import csv
+          import os
+          from datetime import datetime
+
+          commit_time = datetime.fromisoformat(
+              os.environ["COMMIT_TIMESTAMP"].replace("Z", "+00:00")
+          )
+          deployment_time = datetime.fromisoformat(
+              os.environ["DEPLOYMENT_TIMESTAMP"].replace("Z", "+00:00")
+          )
+
+          lead_time_hours = (
+              deployment_time - commit_time
+          ).total_seconds() / 3600
+
+          report_file = "LTFC_Report.csv"
+
+          row = {
+              "Commit_SHA": os.environ["COMMIT_SHA"],
+              "Branch": os.environ["BRANCH_NAME"],
+              "Commit_Timestamp_UTC": os.environ["COMMIT_TIMESTAMP"],
+              "Deployment_ID": os.environ["DEPLOYMENT_ID"],
+              "Deployment_Timestamp_UTC": os.environ["DEPLOYMENT_TIMESTAMP"],
+              "Environment": "production",
+              "Deployment_Status": "success",
+              "Deployment_Type": "SIMULATED",
+              "Lead_Time_Hours": round(lead_time_hours, 2),
+              "Eligible_For_Real_DORA": "NO - simulated deployment"
+          }
+
+          with open(report_file, "w", newline="") as file:
+              writer = csv.DictWriter(file, fieldnames=row.keys())
+              writer.writeheader()
+              writer.writerow(row)
+
+          print("LTFC report generated successfully.")
+          print(f"Lead Time: {lead_time_hours:.2f} hours")
+          PY
+
+      - name: Upload LTFC report
+        uses: actions/upload-artifact@v4
+        with:
+          name: LTFC-Report-${{ github.run_id }}
+          path: LTFC_Report.csv
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Add LTFC result to workflow summary
+        run: |
+          echo "## Lead Time for Changes Report" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit SHA: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Deployment ID: ${{ steps.deployment.outputs.deployment_id }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Deployment type: SIMULATED" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Report: LTFC_Report.csv (see workflow artifact)" >> "$GITHUB_STEP_SUMMARY"
