@@ -1,0 +1,2 @@
+Run_ID,Commit_SHA,Branch,Commit_Timestamp_UTC,Deployment_ID,Deployment_Timestamp_UTC,Environment,Deployment_Status,Deployment_Type,Lead_Time_Hours,Eligible_For_Real_DORA
+47346085111,05d14de8a3b8b34e6ad3827854382876da7662b4,SSP-14-as-a-user-i-can-find-important-items-on-the-board,2026-12-04T19:07:06+05:30,8287106347,2026-12-04T13:40:40Z,production,success,SIMULATED,0.06,NO - simulated deployment

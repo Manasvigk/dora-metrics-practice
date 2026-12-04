@@ -5,8 +5,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   deployments: write
+
+concurrency:
+  group: ltfc-report
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -22,8 +26,6 @@ jobs:
         run: |
           COMMIT_TIMESTAMP=$(git show -s --format=%cI "$GITHUB_SHA")
           echo "commit_timestamp=$COMMIT_TIMESTAMP" >> "$GITHUB_OUTPUT"
-          echo "Commit SHA: $GITHUB_SHA"
-          echo "Commit timestamp: $COMMIT_TIMESTAMP"
 
       - name: Create deployment
         id: deployment
@@ -34,12 +36,8 @@ jobs:
           description: DORA metrics practice
 
       - name: Simulate successful deployment
-        id: capture
         run: |
           echo "Application deployment completed successfully"
-          DEPLOYMENT_TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          echo "deployment_timestamp=$DEPLOYMENT_TIMESTAMP" >> "$GITHUB_OUTPUT"
-          echo "Deployment timestamp: $DEPLOYMENT_TIMESTAMP"
 
       - name: Mark deployment successful
         if: success()
@@ -49,18 +47,28 @@ jobs:
           deployment-id: ${{ steps.deployment.outputs.deployment_id }}
           state: success
 
-      - name: Generate LTFC CSV report
+      - name: Capture deployment completion time
+        id: capture
+        run: |
+          DEPLOYMENT_TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          echo "deployment_timestamp=$DEPLOYMENT_TIMESTAMP" >> "$GITHUB_OUTPUT"
+
+      - name: Generate cumulative LTFC report
+        id: report
         env:
           COMMIT_SHA: ${{ github.sha }}
           COMMIT_TIMESTAMP: ${{ steps.commit.outputs.commit_timestamp }}
           DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment_id }}
           DEPLOYMENT_TIMESTAMP: ${{ steps.capture.outputs.deployment_timestamp }}
           BRANCH_NAME: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           python3 - <<'PY'
           import csv
           import os
           from datetime import datetime
+
+          report_file = "LTFC_Report.csv"
 
           commit_time = datetime.fromisoformat(
               os.environ["COMMIT_TIMESTAMP"].replace("Z", "+00:00")
@@ -69,13 +77,29 @@ jobs:
               os.environ["DEPLOYMENT_TIMESTAMP"].replace("Z", "+00:00")
           )
 
-          lead_time_hours = (
+          lead_time = (
               deployment_time - commit_time
           ).total_seconds() / 3600
 
-          report_file = "LTFC_Report.csv"
+          if lead_time < 0:
+              raise ValueError("Deployment timestamp is earlier than commit timestamp.")
+
+          fields = [
+              "Run_ID",
+              "Commit_SHA",
+              "Branch",
+              "Commit_Timestamp_UTC",
+              "Deployment_ID",
+              "Deployment_Timestamp_UTC",
+              "Environment",
+              "Deployment_Status",
+              "Deployment_Type",
+              "Lead_Time_Hours",
+              "Eligible_For_Real_DORA"
+          ]
 
           row = {
+              "Run_ID": os.environ["RUN_ID"],
               "Commit_SHA": os.environ["COMMIT_SHA"],
               "Branch": os.environ["BRANCH_NAME"],
               "Commit_Timestamp_UTC": os.environ["COMMIT_TIMESTAMP"],
@@ -84,31 +108,63 @@ jobs:
               "Environment": "production",
               "Deployment_Status": "success",
               "Deployment_Type": "SIMULATED",
-              "Lead_Time_Hours": round(lead_time_hours, 2),
+              "Lead_Time_Hours": round(lead_time, 2),
               "Eligible_For_Real_DORA": "NO - simulated deployment"
           }
 
-          with open(report_file, "w", newline="") as file:
-              writer = csv.DictWriter(file, fieldnames=row.keys())
-              writer.writeheader()
-              writer.writerow(row)
+          rows = []
 
-          print("LTFC report generated successfully.")
-          print(f"Lead Time: {lead_time_hours:.2f} hours")
+          if os.path.exists(report_file):
+              with open(report_file, newline="") as f:
+                  reader = csv.DictReader(f)
+                  if reader.fieldnames == fields:
+                      rows = list(reader)
+
+          # Prevent duplicate records if the same run is processed again.
+          rows = [r for r in rows if r["Run_ID"] != row["Run_ID"]]
+          rows.append(row)
+
+          with open(report_file, "w", newline="") as f:
+              writer = csv.DictWriter(f, fieldnames=fields)
+              writer.writeheader()
+              writer.writerows(rows)
+
+          print(f"Lead Time: {lead_time:.2f} hours")
+          print(f"Total report records: {len(rows)}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"lead_time={lead_time:.2f}\n")
+              f.write(f"record_count={len(rows)}\n")
           PY
 
-      - name: Upload LTFC report
-        uses: actions/upload-artifact@v4
-        with:
-          name: LTFC-Report-${{ github.run_id }}
-          path: LTFC_Report.csv
-          if-no-files-found: error
-          retention-days: 90
-
-      - name: Add LTFC result to workflow summary
+      - name: Display LTFC report in Actions Summary
+        env:
+          LEAD_TIME: ${{ steps.report.outputs.lead_time }}
+          RECORD_COUNT: ${{ steps.report.outputs.record_count }}
         run: |
-          echo "## Lead Time for Changes Report" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Commit SHA: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Deployment ID: ${{ steps.deployment.outputs.deployment_id }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Deployment type: SIMULATED" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Report: LTFC_Report.csv (see workflow artifact)" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Lead Time for Changes Report"
+            echo ""
+            echo "| Metric | Result |"
+            echo "|---|---|"
+            echo "| Commit SHA | $GITHUB_SHA |"
+            echo "| Deployment ID | ${{ steps.deployment.outputs.deployment_id }} |"
+            echo "| Lead Time | ${LEAD_TIME} hours |"
+            echo "| Total records | ${RECORD_COUNT} |"
+            echo "| Deployment type | SIMULATED |"
+            echo "| Real DORA eligible | No |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save cumulative report to GitHub
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add LTFC_Report.csv
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update cumulative LTFC report"
+            git push
+          else
+            echo "No report changes to commit."
+          fi
